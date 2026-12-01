@@ -235,8 +235,9 @@ Then send back the two files the run printed:
 
 Sample intervals: perf counters every 5s, `fs perf stats` every 30s,
 `fs status`, `cache status` and `objecter_requests` every 60s,
-`session ls` every 180s, historic ops / `dump loads` / `dump_mempools`
-and the metadata pool OSDs every 300s, health detail every 300s. The run
+`session ls` every 180s, historic ops, `dump_mempools` and the metadata
+pool OSDs every 300s, health detail every 300s, `dump loads` every 900s
+and only the top 2 levels of the tree (see below). The run
 directory is created under `/var/log/ceph` (see `-o`); the script prints
 its path on exit, and `<out-dir>/mds-probe-current` points at it.
 
@@ -269,6 +270,38 @@ takes about four times as long:
 ```
 QUALITY_STRICT=Y ./ceph_mds_probe.sh --status
 ```
+
+### What sampling costs the MDS: `dump loads`
+
+Most of what the probe asks for is cheap for the MDS: perf counters and
+the op tracker are read without the big MDS lock. `dump loads` is not.
+The MDS holds `mds_lock` - the lock every client request needs - while it
+walks every dirfrag that has load on it, iterates its dentries and
+formats each one, and only then serves the next request. On a busy rank
+an unlimited dump is tens of MB of JSON, and every client request waits
+for it:
+
+- on a reef 18.2.8 cluster (54 active ranks) the unlimited dump every 5
+  minutes stalled all client requests of each busy rank for 1-5 s (mean
+  1.2-3.1 s), about 300 times a day per rank, and 95-100% of the stalls
+  ended exactly when the `dump loads` reply went out;
+- on a test rank with 21k hot directories (16 MB of JSON) client lookups
+  waited up to 7.6 s (p99 4.0 s) during the unlimited dump, against
+  0.2 s max with `--loads-depth 2` (160 KB), which is what they see
+  without any dump.
+
+So the probe asks for the top `--loads-depth` levels only (default 2:
+`/`, `/a`, `/a/b`), every `--loads-interval` (default 900s). The load of
+a dirfrag is nested: the top dirfrag of a subtree carries the load of
+everything below it, so the shallow dump still names the busiest
+subtrees. The walk still visits the dentries of every hot directory above the depth,
+so a deeper limit costs more on a tree with large directories near the
+top. With CephFS subvolumes (`/volumes/<group>/<subvolume>`) depth 3 is
+what names a subvolume; take it only for a short window, or where the
+subvolume directories are few. `--loads-depth -1` is the old unlimited
+dump; do not use it on a production cluster. pacific does not take a
+depth: the probe then turns the stream off for that daemon and says so
+in `meta/errors.log` rather than fall back to the unlimited dump.
 
 ## Host CPU (`--ssh`)
 
@@ -323,7 +356,9 @@ collections can be compared.
 | `--skip-sessions` | do not sample session ls (large clusters) |
 | `--histops-interval <sec>` | historic ops / ops in flight interval, 0 = disable (default 300) |
 | `--skip-histops` | do not sample historic ops (hot-subtree analysis) |
-| `--loads-interval <sec>` | dump loads / dump_mempools interval, 0 = disable (default 300) |
+| `--loads-interval <sec>` | dump loads interval, 0 = disable (default 900); it blocks the MDS while it runs, see above |
+| `--loads-depth <n>` | dirfrag depth of dump loads, -1 = no limit (default 2) |
+| `--mempools-interval <sec>` | dump_mempools interval, 0 = disable (default 300) |
 | `--health-interval <sec>` | cluster health detail interval, 0 = disable (default 300) |
 | `--osd-limit <n>` | sample this many metadata pool OSDs, 0 = disable (default 4) |
 | `--osd-interval <sec>` | metadata pool OSD interval (default 300) |
@@ -374,7 +409,8 @@ gzip stream, which saves another third.
 <run-dir>/perf-<mds>.<day>.jsonl      raw perf counters
 <run-dir>/objecter-<mds>.<day>.jsonl  MDS -> OSD requests in flight
 <run-dir>/session-<mds>.<day>.jsonl   per-session caps
-<run-dir>/loads-<mds>.<day>.jsonl     balancer / subtree load
+<run-dir>/loads-<mds>.<day>.jsonl     balancer / subtree load (top
+                                      --loads-depth levels)
 <run-dir>/mempools-<mds>.<day>.jsonl  cache memory accounting
 <run-dir>/cache-<mds>.<day>.log       cache status snapshots
 <run-dir>/histops-<mds>.<day>.log     historic ops by duration + ops in

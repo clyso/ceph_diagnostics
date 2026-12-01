@@ -68,6 +68,8 @@ CACHE_INTERVAL="${CACHE_INTERVAL:-60}"
 OBJECTER_INTERVAL="${OBJECTER_INTERVAL:-60}"
 SESSION_INTERVAL="${SESSION_INTERVAL:-180}"
 HISTOPS_INTERVAL="${HISTOPS_INTERVAL:-300}"
+# also take the time-ordered dump_historic_ops (Y/N)
+HISTOPS_RECENT="${HISTOPS_RECENT:-N}"
 HEALTH_INTERVAL="${HEALTH_INTERVAL:-300}"
 LOADS_INTERVAL="${LOADS_INTERVAL:-900}"
 # `dump loads` holds mds_lock while it walks the hot dirfrags and formats
@@ -175,6 +177,8 @@ usage()
     echo "                                  interval, 0 = disable"
     echo "                                  (default ${HISTOPS_INTERVAL})"
     echo "      --skip-histops              same as --histops-interval 0"
+    echo "      --histops-recent            also sample dump_historic_ops (the most"
+    echo "                                  recent ops, not only the slowest)"
     echo "      --loads-interval <sec>      dump loads sampling interval, 0 = disable"
     echo "                                  (default ${LOADS_INTERVAL}); dump loads"
     echo "                                  blocks the MDS while it runs, see USAGE.md"
@@ -817,6 +821,7 @@ collect_meta() {
         echo "objecter-interval: ${OBJECTER_INTERVAL}"
         echo "session-interval: ${SESSION_INTERVAL}"
         echo "histops-interval: ${HISTOPS_INTERVAL}"
+        echo "histops-recent: ${HISTOPS_RECENT}"
         echo "loads-interval: ${LOADS_INTERVAL}"
         echo "loads-depth: ${LOADS_DEPTH}"
         echo "mempools-interval: ${MEMPOOLS_INTERVAL}"
@@ -917,12 +922,22 @@ sample_cache_one() {
         ${CEPH_TELL} tell "$1" cache status
 }
 
+# The op history keeps the mds_op_history_size slowest ops of the last
+# mds_op_history_duration seconds: what dump_historic_ops_by_duration
+# returns is the tail of the latency distribution, not a sample of the
+# workload. dump_historic_ops returns the same history in time order;
+# --histops-recent takes it as well, under a header of its own
+# ("<mds> recent ops"), for an op mix that is not biased towards the
+# slow ops. Neither takes mds_lock (the op tracker has its own lock).
 sample_histops_one() {
     local out
     out="$(stream_file histops "$1").log"
 
     record_text "${out}" "$1" \
         ${CEPH_TELL} tell "$1" dump_historic_ops_by_duration
+    [ "${HISTOPS_RECENT}" = Y ] &&
+        record_text "${out}" "$1 recent ops" \
+            ${CEPH_TELL} tell "$1" dump_historic_ops
     record_text "${out}" "$1 ops in flight" \
         ${CEPH_TELL} tell "$1" dump_ops_in_flight
 }
@@ -1433,6 +1448,7 @@ estimate_volume() {
     total=$((total + $(per_day "${SESSION_INTERVAL}"   "${s_sess}"  "${nmds}")))
     total=$((total + $(per_day "${OBJECTER_INTERVAL}"  $((2048 / cz)) "${nmds}")))
     total=$((total + $(per_day "${CACHE_INTERVAL}"     $((2048 / cz)) "${nmds}")))
+    [ "${HISTOPS_RECENT}" = Y ] && s_hist=$((s_hist * 2))
     total=$((total + $(per_day "${HISTOPS_INTERVAL}"   "${s_hist}"  "${nmds}")))
     total=$((total + $(per_day "${LOADS_INTERVAL}"     $((8192 / cz)) "${nmds}")))
     total=$((total + $(per_day "${MEMPOOLS_INTERVAL}"  $((4096 / cz)) "${nmds}")))
@@ -1912,7 +1928,7 @@ cleanup() {
 # Main
 #
 
-OPTIONS=$(getopt -o c:d:f:hi:o:s:t:T:vV --long archive,cache-interval:,ceph-config-file:,daemonperf,discovery-interval:,duration:,enable-stats-module,force,fs:,fs-perf-interval:,fs-status-interval:,health-interval:,help,histops-interval:,loads-depth:,loads-interval:,mempools-interval:,max-parallel:,no-archive,no-compress,no-space-check,objecter-interval:,osd-interval:,osd-limit:,out-dir:,pack,perf-interval:,plain-ssh,run-dir:,session-interval:,skip-histops,skip-sessions,ssh,status,stop,tag:,tell-timeout:,timeout:,verbose,version -- "$@")
+OPTIONS=$(getopt -o c:d:f:hi:o:s:t:T:vV --long archive,cache-interval:,ceph-config-file:,daemonperf,discovery-interval:,duration:,enable-stats-module,force,fs:,fs-perf-interval:,fs-status-interval:,health-interval:,help,histops-interval:,histops-recent,loads-depth:,loads-interval:,mempools-interval:,max-parallel:,no-archive,no-compress,no-space-check,objecter-interval:,osd-interval:,osd-limit:,out-dir:,pack,perf-interval:,plain-ssh,run-dir:,session-interval:,skip-histops,skip-sessions,ssh,status,stop,tag:,tell-timeout:,timeout:,verbose,version -- "$@")
 if [ $? -ne 0 ]; then
     usage >&2
     exit 1
@@ -1972,6 +1988,10 @@ while true; do
         --histops-interval)
             HISTOPS_INTERVAL="$2"
             shift 2
+            ;;
+        --histops-recent)
+            HISTOPS_RECENT=Y
+            shift
             ;;
         --skip-histops)
             HISTOPS_INTERVAL=0

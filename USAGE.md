@@ -226,6 +226,14 @@ Then send back the two files the run printed:
   ceph config rm mds mds_op_history_duration
   ```
 
+- **The historic ops are the slow tail, not a sample of the workload.**
+  `dump_historic_ops_by_duration` returns the `mds_op_history_size`
+  slowest ops of the last `mds_op_history_duration` seconds. Their op
+  types say which requests are slow, not which are frequent: a workload
+  of 99% lookups whose slow requests are creates shows up as creates.
+  `--histops-recent` also samples `dump_historic_ops`, the same history
+  in time order (the last ops to complete), which is a sample of the op
+  mix, under a header of its own. It doubles the histops volume.
 - **Tens of thousands of sessions**: add `-s 300`, or `--skip-sessions`. The
   cost is that the caps decision degrades to "no session data to assess".
 - **Take an ordinary diagnostics snapshot too**, for the cluster context
@@ -356,6 +364,7 @@ collections can be compared.
 | `--skip-sessions` | do not sample session ls (large clusters) |
 | `--histops-interval <sec>` | historic ops / ops in flight interval, 0 = disable (default 300) |
 | `--skip-histops` | do not sample historic ops (hot-subtree analysis) |
+| `--histops-recent` | also sample `dump_historic_ops`, the time-ordered history (the op mix, where the default is the slow tail) |
 | `--loads-interval <sec>` | dump loads interval, 0 = disable (default 900); it blocks the MDS while it runs, see above |
 | `--loads-depth <n>` | dirfrag depth of dump loads, -1 = no limit (default 2) |
 | `--mempools-interval <sec>` | dump_mempools interval, 0 = disable (default 300) |
@@ -413,7 +422,8 @@ gzip stream, which saves another third.
                                       --loads-depth levels)
 <run-dir>/mempools-<mds>.<day>.jsonl  cache memory accounting
 <run-dir>/cache-<mds>.<day>.log       cache status snapshots
-<run-dir>/histops-<mds>.<day>.log     historic ops by duration + ops in
+<run-dir>/histops-<mds>.<day>.log     historic ops by duration (+ the
+                                      recent ones with --histops-recent) + ops in
                                       flight (hot-subtree candidates)
 <run-dir>/osd-perf-<osd>.<day>.jsonl  metadata pool OSDs, filtered perf
 <run-dir>/osd-histops-<osd>.<day>.log metadata pool OSDs, slow ops

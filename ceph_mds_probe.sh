@@ -31,7 +31,7 @@
 #   perf-<mds>.<day>.jsonl      raw perf counters (5s)
 #   objecter-<mds>.<day>.jsonl  MDS -> OSD requests in flight (60s)
 #   session-<mds>.<day>.jsonl   per-session caps (180s)
-#   loads-<mds>.<day>.jsonl     balancer / subtree load (300s)
+#   loads-<mds>.<day>.jsonl     balancer / subtree load, depth-limited (900s)
 #   mempools-<mds>.<day>.jsonl  cache memory accounting (300s)
 #   cache-<mds>.<day>.log       cache status snapshots (60s)
 #   histops-<mds>.<day>.log     historic ops by duration + ops in flight (300s)
@@ -71,8 +71,15 @@ CACHE_INTERVAL="${CACHE_INTERVAL:-60}"
 OBJECTER_INTERVAL="${OBJECTER_INTERVAL:-60}"
 SESSION_INTERVAL="${SESSION_INTERVAL:-180}"
 HISTOPS_INTERVAL="${HISTOPS_INTERVAL:-300}"
+# also take the time-ordered dump_historic_ops (Y/N)
+HISTOPS_RECENT="${HISTOPS_RECENT:-N}"
 HEALTH_INTERVAL="${HEALTH_INTERVAL:-300}"
-LOADS_INTERVAL="${LOADS_INTERVAL:-300}"
+LOADS_INTERVAL="${LOADS_INTERVAL:-900}"
+# `dump loads` holds mds_lock while it walks the hot dirfrags and formats
+# every one of them; without a depth limit that stalls every client
+# request on a busy MDS for seconds. -1 = no limit (the old behaviour).
+LOADS_DEPTH="${LOADS_DEPTH:-2}"
+MEMPOOLS_INTERVAL="${MEMPOOLS_INTERVAL:-300}"
 OSD_INTERVAL="${OSD_INTERVAL:-300}"
 DISCOVERY_INTERVAL="${DISCOVERY_INTERVAL:-60}"
 OSD_LIMIT="${OSD_LIMIT:-4}"
@@ -173,8 +180,15 @@ usage()
     echo "                                  interval, 0 = disable"
     echo "                                  (default ${HISTOPS_INTERVAL})"
     echo "      --skip-histops              same as --histops-interval 0"
-    echo "      --loads-interval <sec>      dump loads / dump_mempools sampling"
-    echo "                                  interval, 0 = disable (default ${LOADS_INTERVAL})"
+    echo "      --histops-recent            also sample dump_historic_ops (the most"
+    echo "                                  recent ops, not only the slowest)"
+    echo "      --loads-interval <sec>      dump loads sampling interval, 0 = disable"
+    echo "                                  (default ${LOADS_INTERVAL}); dump loads"
+    echo "                                  blocks the MDS while it runs, see USAGE.md"
+    echo "      --loads-depth <n>           dirfrag depth of dump loads, -1 = no"
+    echo "                                  limit (default ${LOADS_DEPTH})"
+    echo "      --mempools-interval <sec>   dump_mempools sampling interval,"
+    echo "                                  0 = disable (default ${MEMPOOLS_INTERVAL})"
     echo "      --health-interval <sec>     cluster health detail sampling"
     echo "                                  interval, 0 = disable"
     echo "                                  (default ${HEALTH_INTERVAL})"
@@ -810,7 +824,10 @@ collect_meta() {
         echo "objecter-interval: ${OBJECTER_INTERVAL}"
         echo "session-interval: ${SESSION_INTERVAL}"
         echo "histops-interval: ${HISTOPS_INTERVAL}"
+        echo "histops-recent: ${HISTOPS_RECENT}"
         echo "loads-interval: ${LOADS_INTERVAL}"
+        echo "loads-depth: ${LOADS_DEPTH}"
+        echo "mempools-interval: ${MEMPOOLS_INTERVAL}"
         echo "health-interval: ${HEALTH_INTERVAL}"
         echo "osd-interval: ${OSD_INTERVAL}"
         echo "osd-limit: ${OSD_LIMIT}"
@@ -867,9 +884,38 @@ sample_objecter_one() {
         ${CEPH_TELL} tell "$1" objecter_requests -f json
 }
 
+# `dump loads` runs under mds_lock: the MDS walks the dentries of every
+# dirfrag with load on it and formats each one before it serves any other
+# request. Unlimited, that is tens of MB of JSON on a busy MDS and every
+# client request stalls 1-5 s for it, every sample. The depth (the "depth"
+# argument, quincy and later) bounds both the walk and the output to the
+# top levels of the tree, which is all the analyzer uses: it ranks the
+# busiest subtrees, and the load of a subtree is carried by its top
+# dirfrag (pop_auth_subtree_nested). A release that does not take the
+# argument (pacific) rejects it with EINVAL; there the unlimited dump is
+# not taken behind the user's back, the stream is turned off instead
+# unless --loads-depth -1 asked for it.
 sample_loads_one() {
-    record_json "$(stream_file loads "$1").jsonl" "$1" . \
-        ${CEPH_TELL} tell "$1" dump loads -f json
+    local d="$1"
+
+    if [ "${LOADS_DEPTH}" -lt 0 ]; then
+        record_json "$(stream_file loads "${d}").jsonl" "${d}" . \
+            ${CEPH_TELL} tell "${d}" dump loads -f json
+        return 0
+    fi
+    [ -e "${RUN_DIR}/run/loads-nodepth-${d}" ] && return 0
+    record_json "$(stream_file loads "${d}").jsonl" "${d}" . \
+        ${CEPH_TELL} tell "${d}" dump loads "${LOADS_DEPTH}" -f json && return 0
+    if [ "${RECORD_JSON_RC}" = 22 ]; then
+        : > "${RUN_DIR}/run/loads-nodepth-${d}"
+        echo "$(now_iso) ${d}: dump loads does not take a depth on this release; not sampling it (--loads-depth -1 samples it unlimited, which blocks the MDS for the whole dump)" \
+            >> "${RUN_DIR}/meta/errors.log"
+        info "WARNING: ${d} does not take a dump loads depth, the loads stream is off for it"
+    fi
+    return 0
+}
+
+sample_mempools_one() {
     record_json "$(stream_file mempools "$1").jsonl" "$1" . \
         ${CEPH_TELL} tell "$1" dump_mempools -f json
 }
@@ -879,12 +925,22 @@ sample_cache_one() {
         ${CEPH_TELL} tell "$1" cache status
 }
 
+# The op history keeps the mds_op_history_size slowest ops of the last
+# mds_op_history_duration seconds: what dump_historic_ops_by_duration
+# returns is the tail of the latency distribution, not a sample of the
+# workload. dump_historic_ops returns the same history in time order;
+# --histops-recent takes it as well, under a header of its own
+# ("<mds> recent ops"), for an op mix that is not biased towards the
+# slow ops. Neither takes mds_lock (the op tracker has its own lock).
 sample_histops_one() {
     local out
     out="$(stream_file histops "$1").log"
 
     record_text "${out}" "$1" \
         ${CEPH_TELL} tell "$1" dump_historic_ops_by_duration
+    [ "${HISTOPS_RECENT}" = Y ] &&
+        record_text "${out}" "$1 recent ops" \
+            ${CEPH_TELL} tell "$1" dump_historic_ops
     record_text "${out}" "$1 ops in flight" \
         ${CEPH_TELL} tell "$1" dump_ops_in_flight
 }
@@ -987,6 +1043,16 @@ worker_loads() {
         t0=$(date +%s)
         run_parallel sample_loads_one $(current_mdss)
         nap_rest "${t0}" "${LOADS_INTERVAL}"
+    done
+}
+
+worker_mempools() {
+    local t0
+
+    while running; do
+        t0=$(date +%s)
+        run_parallel sample_mempools_one $(current_mdss)
+        nap_rest "${t0}" "${MEMPOOLS_INTERVAL}"
     done
 }
 
@@ -1385,8 +1451,10 @@ estimate_volume() {
     total=$((total + $(per_day "${SESSION_INTERVAL}"   "${s_sess}"  "${nmds}")))
     total=$((total + $(per_day "${OBJECTER_INTERVAL}"  $((2048 / cz)) "${nmds}")))
     total=$((total + $(per_day "${CACHE_INTERVAL}"     $((2048 / cz)) "${nmds}")))
+    [ "${HISTOPS_RECENT}" = Y ] && s_hist=$((s_hist * 2))
     total=$((total + $(per_day "${HISTOPS_INTERVAL}"   "${s_hist}"  "${nmds}")))
     total=$((total + $(per_day "${LOADS_INTERVAL}"     $((8192 / cz)) "${nmds}")))
+    total=$((total + $(per_day "${MEMPOOLS_INTERVAL}"  $((4096 / cz)) "${nmds}")))
     total=$((total + $(per_day "${FS_PERF_INTERVAL}"   "${s_fsperf}" 1)))
     total=$((total + $(per_day "${FS_STATUS_INTERVAL}" $((4096 / cz)) "$(current_fses | grep -c .)")))
     total=$((total + $(per_day "${HEALTH_INTERVAL}"    $((4096 / cz)) 1)))
@@ -1452,13 +1520,19 @@ pi_get() {
 }
 
 expected_interval() {
+    local v
+
     case "$1" in
         perf-*)          pi_get perf-interval ;;
         objecter-*)      pi_get objecter-interval ;;
         session-*)       pi_get session-interval ;;
         cache-*)         pi_get cache-interval ;;
         histops-*)       pi_get histops-interval ;;
-        loads-*|mempools-*) pi_get loads-interval ;;
+        loads-*)         pi_get loads-interval ;;
+        mempools-*)      v=$(pi_get mempools-interval)
+                         # runs made before the two were split
+                         [ -n "${v}" ] || v=$(pi_get loads-interval)
+                         echo "${v}" ;;
         fs-perf-stats*)  pi_get fs-perf-interval ;;
         fs-status*)      pi_get fs-status-interval ;;
         health*)         pi_get health-interval ;;
@@ -1810,6 +1884,7 @@ run_probe() {
     [ "${SESSION_INTERVAL}"   -gt 0 ] && start_worker worker_session
     [ "${HISTOPS_INTERVAL}"   -gt 0 ] && start_worker worker_histops
     [ "${LOADS_INTERVAL}"     -gt 0 ] && start_worker worker_loads
+    [ "${MEMPOOLS_INTERVAL}"  -gt 0 ] && start_worker worker_mempools
     [ "${HEALTH_INTERVAL}"    -gt 0 ] && start_worker worker_health
     [ "${FS_STATUS_INTERVAL}" -gt 0 ] && start_worker worker_fs_status
     [ "${OSD_LIMIT}" -gt 0 ]          && start_worker worker_osd
@@ -1856,7 +1931,7 @@ cleanup() {
 # Main
 #
 
-OPTIONS=$(getopt -o c:d:f:hi:o:s:t:T:vV --long archive,cache-interval:,ceph-config-file:,daemonperf,discovery-interval:,duration:,enable-stats-module,force,fs:,fs-perf-interval:,fs-status-interval:,health-interval:,help,histops-interval:,loads-interval:,max-parallel:,no-archive,no-compress,no-space-check,objecter-interval:,osd-interval:,osd-limit:,out-dir:,pack,perf-interval:,plain-ssh,run-dir:,session-interval:,skip-histops,skip-sessions,ssh,status,stop,tag:,tell-timeout:,timeout:,verbose,version -- "$@")
+OPTIONS=$(getopt -o c:d:f:hi:o:s:t:T:vV --long archive,cache-interval:,ceph-config-file:,daemonperf,discovery-interval:,duration:,enable-stats-module,force,fs:,fs-perf-interval:,fs-status-interval:,health-interval:,help,histops-interval:,histops-recent,loads-depth:,loads-interval:,mempools-interval:,max-parallel:,no-archive,no-compress,no-space-check,objecter-interval:,osd-interval:,osd-limit:,out-dir:,pack,perf-interval:,plain-ssh,run-dir:,session-interval:,skip-histops,skip-sessions,ssh,status,stop,tag:,tell-timeout:,timeout:,verbose,version -- "$@")
 if [ $? -ne 0 ]; then
     usage >&2
     exit 1
@@ -1917,12 +1992,24 @@ while true; do
             HISTOPS_INTERVAL="$2"
             shift 2
             ;;
+        --histops-recent)
+            HISTOPS_RECENT=Y
+            shift
+            ;;
         --skip-histops)
             HISTOPS_INTERVAL=0
             shift
             ;;
         --loads-interval)
             LOADS_INTERVAL="$2"
+            shift 2
+            ;;
+        --loads-depth)
+            LOADS_DEPTH="$2"
+            shift 2
+            ;;
+        --mempools-interval)
+            MEMPOOLS_INTERVAL="$2"
             shift 2
             ;;
         --health-interval)
@@ -2032,6 +2119,12 @@ done
 
 if ! [ "${CEPH_TIMEOUT}" -gt 0 ]; then
     echo "Invalid ceph timeout: ${CEPH_TIMEOUT}" >&1
+    usage >&2
+    exit 1
+fi
+
+if ! [ "${LOADS_DEPTH}" -ge -1 ] 2>/dev/null; then
+    echo "Invalid --loads-depth: ${LOADS_DEPTH} (-1 = no limit, or >= 0)" >&2
     usage >&2
     exit 1
 fi

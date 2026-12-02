@@ -1,3 +1,16 @@
+# Which script do I run?
+
+| Your cluster | Run | Where |
+|---|---|---|
+| Deployed with cephadm, or packages | `ceph_diagnostics_collect.sh` | Any host where the `ceph` CLI works with the admin keyring |
+| Deployed with Rook | `ceph_diagnostics_rook_collect.sh` (with `ceph_diagnostics_collect.sh` next to it) | Any machine where `kubectl` (and ideally `helm`) reaches the cluster; it runs the Ceph collector in the toolbox pod itself |
+| Per-node logs and daemon state (cephadm) | `ceph_diagnostics_node_collect.sh` | Each Ceph host you are asked about |
+| CephFS MDS tuning | `ceph_mds_probe.sh` | See [below](#cephfs-mds-tuning-probe) |
+
+Each script writes one tarball to `/tmp` and prints its path at the end;
+send that file. Sensitive values (keys, passwords, tokens) are censored
+by default.
+
 # Ceph Diagnostics
 
 This repository contains `ceph_diagnostics_collect.sh` script that
@@ -31,6 +44,67 @@ available run:
 
 There is ceph_diagnostics_show tool that may be useful for analyzing
 collected data. See ceph_diagnostics_show/README.md for details.
+
+# Rook Diagnostics
+
+For a Ceph cluster deployed with Rook, `ceph_diagnostics_rook_collect.sh`
+collects the Kubernetes side, and runs `ceph_diagnostics_collect.sh` in the
+Rook toolbox pod for the Ceph side. Both end up in one tarball.
+
+## What is being collected ?
+
+- Kubernetes version, nodes (labels, zones, instance types, capacity,
+  allocated resources), StorageClasses, CSI drivers, and a one-line summary
+  of every PV and PVC.
+- Helm values (user-supplied and computed) and history of the `rook-ceph`
+  and `rook-ceph-cluster` releases, if `helm` is installed.
+- All Rook custom resources (`CephCluster`, `CephBlockPool`,
+  `CephFilesystem`, `CephObjectStore`, ...).
+- In the Rook namespace(s): pods, deployments, daemonsets, jobs, services,
+  PVCs, PDBs, events, the Rook ConfigMaps (`rook-config-override`,
+  `rook-ceph-operator-config`, ...), the operator log, and the previous log
+  of any restarted container.
+- The output of `ceph_diagnostics_collect.sh`, run in the toolbox pod
+  (`ceph_collect.tar.gz` inside the archive).
+
+It only reads. Secrets are never fetched (only their names), and values
+that look like passwords, keys or tokens in Helm values and logs are
+censored unless `--uncensored` is given.
+
+## How to execute ?
+
+Download both scripts into the same directory on a machine where `kubectl`
+(and ideally `helm`) can reach the cluster, then:
+```
+./ceph_diagnostics_rook_collect.sh
+```
+
+The Rook toolbox must be running for the Ceph side
+(`toolbox.enabled: true` in the `rook-ceph-cluster` chart). If the cluster is
+not in the `rook-ceph` namespace, or the operator runs in another namespace,
+use `-n` and `-o`; `-k` selects a kubeconfig context. Run
+`./ceph_diagnostics_rook_collect.sh -h` for all options.
+
+Example, for a cluster in the default `rook-ceph` namespace:
+```
+curl -LO https://raw.githubusercontent.com/clyso/ceph_diagnostics/main/ceph_diagnostics_collect.sh
+curl -LO https://raw.githubusercontent.com/clyso/ceph_diagnostics/main/ceph_diagnostics_rook_collect.sh
+chmod +x ceph_diagnostics_*.sh
+./ceph_diagnostics_rook_collect.sh
+# ... result: /tmp/rook-collect_20261202_184400-AbC.tar.gz
+```
+
+It takes about a minute on a small cluster. The archive contains the
+Kubernetes data as plain files and the Ceph data as `ceph_collect.tar.gz`.
+Without a running toolbox it still collects the Kubernetes side and says
+how to get the Ceph side. Running `ceph_diagnostics_collect.sh` on a host
+without a Ceph config but with `kubectl` access to a Rook cluster points
+you to this script.
+
+What it needs: `kubectl` with read access to the cluster (get/list on
+most resources, `pods/log`, and `pods/exec` in the Rook namespace for the
+toolbox step), `helm` for the Helm values, and `sh`, `sed` and `tar`
+(Linux or macOS).
 
 # Ceph Node Diagnostics
 

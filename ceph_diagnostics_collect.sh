@@ -924,6 +924,25 @@ if [ "${VERBOSE}" = Y ]; then
     set -x
 fi
 
+# No ceph CLI or ceph config here, but kubectl sees a Rook cluster: this is
+# a Kubernetes admin host, and the Rook collector is the right tool (it runs
+# this script in the toolbox itself). Only checked when the normal path
+# would fail anyway, so a cephadm admin node that also has kubectl is not
+# affected.
+if { ! which ${CEPH%% *} > /dev/null 2>&1 || [ ! -r "${CEPH_CONFIG_FILE}" ]; } &&
+   which kubectl > /dev/null 2>&1; then
+    rook_ns=$(kubectl get cephclusters -A --request-timeout=10s \
+                  -o jsonpath='{.items[*].metadata.namespace}' 2>/dev/null)
+    if [ -n "${rook_ns}" ]; then
+        echo "No ceph CLI or ${CEPH_CONFIG_FILE} here, but kubectl sees a Rook" \
+             "cluster in namespace(s): ${rook_ns}." >&2
+        echo "For Rook, run ceph_diagnostics_rook_collect.sh instead: it" \
+             "collects the Kubernetes side and runs this script in the" \
+             "toolbox pod." >&2
+        exit 1
+    fi
+fi
+
 # check `jq` is available
 if ! which jq > /dev/null 2>&1; then
     echo "jq command not found, please install jq package" >&2

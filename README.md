@@ -64,6 +64,16 @@ Rook toolbox pod for the Ceph side. Both end up in one tarball.
   PVCs, PDBs, events, the Rook ConfigMaps (`rook-config-override`,
   `rook-ceph-operator-config`, ...), the operator log, and the previous log
   of any restarted container.
+- The log (current and previous) of the pod of every daemon that has a
+  recent crash report, and of any daemon named with `--daemon`, e.g.
+  `--daemon osd.12`. A pod that was deleted or scaled to 0 has no log left
+  in Kubernetes: send that from your log aggregator.
+- The cluster and audit log as far back as a mon pod's log goes (48 hours by
+  default); `ceph log last` covers only a few hours on a large cluster.
+- Per storage node, through one running OSD pod: kernel version and command
+  line, CPU microcode, block devices and device-mapper tables, kernel log
+  lines about hardware and I/O errors, and SMART health of the drives.
+  `--skip-node-info` turns this off.
 - The output of `ceph_diagnostics_collect.sh`, run in the toolbox pod
   (`ceph_collect.tar.gz` inside the archive).
 

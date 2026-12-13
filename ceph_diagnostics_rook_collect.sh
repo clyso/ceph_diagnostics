@@ -18,6 +18,10 @@ NAMESPACE="${NAMESPACE:-rook-ceph}"
 OPERATOR_NAMESPACE="${OPERATOR_NAMESPACE:-}"
 KUBECTL_TIMEOUT="${KUBECTL_TIMEOUT:-30}"
 LOG_LINES="${LOG_LINES:-2000}"
+DAEMONS="${DAEMONS:-}"
+DAEMON_LOG_LINES="${DAEMON_LOG_LINES:-200000}"
+CLUSTER_LOG_SINCE="${CLUSTER_LOG_SINCE:-48h}"
+NODE_INFO="${NODE_INFO:-Y}"
 CEPH_COLLECT="${CEPH_COLLECT:-Y}"
 CEPH_COLLECT_OPTS="${CEPH_COLLECT_OPTS:-}"
 VERBOSE="${VERBOSE:-N}"
@@ -42,6 +46,13 @@ usage()
     echo "  -o | --operator-namespace <ns>         namespace of the Rook operator and CSI pods"
     echo "                                         (default: same as --namespace)"
     echo "  -l | --log-lines <N>                   lines of operator / restarted pod logs (default ${LOG_LINES})"
+    echo "  -D | --daemon <type.id>                also collect the logs of this daemon's pod, e.g."
+    echo "                                         osd.12 (repeatable; daemons with a recent crash"
+    echo "                                         report are added automatically)"
+    echo "  -L | --daemon-log-lines <N>            lines of those daemon logs (default ${DAEMON_LOG_LINES})"
+    echo "  -C | --cluster-log-since <duration>    how far back to read the cluster log from a mon"
+    echo "                                         pod (default ${CLUSTER_LOG_SINCE})"
+    echo "  -N | --skip-node-info                  don't exec into osd pods for kernel / device info"
     echo "  -t | --timeout <sec>                   timeout for each kubectl request (default ${KUBECTL_TIMEOUT})"
     echo "  -s | --skip-ceph-collect               don't run ceph_diagnostics_collect.sh in the toolbox"
     echo "  -c | --ceph-collect-opts <opts>        extra options for ceph_diagnostics_collect.sh"
@@ -134,7 +145,11 @@ get_script_info() {
     store ${t}-options        echo "namespace=${NAMESPACE}" \
                                    "operator_namespace=${OPERATOR_NAMESPACE}" \
                                    "context=${KUBE_CONTEXT:-<current>}" \
-                                   "log_lines=${LOG_LINES}"
+                                   "log_lines=${LOG_LINES}" \
+                                   "daemons=${DAEMONS}" \
+                                   "daemon_log_lines=${DAEMON_LOG_LINES}" \
+                                   "cluster_log_since=${CLUSTER_LOG_SINCE}" \
+                                   "node_info=${NODE_INFO}"
 }
 
 get_kubernetes_info() {
@@ -306,6 +321,134 @@ get_log_info() {
     done
 }
 
+# cluster and audit log lines of a mon's stderr; the mgr's audit [DBG]
+# polling is most of it and says nothing
+filter_cluster_log() {
+    grep -E '^(debug )?(cluster|audit) [0-9]' | grep -v ' audit \[DBG\] ' |
+        uniq | censor_log
+}
+
+#
+# The mons keep only the last few thousand cluster log lines ("ceph log
+# last"), hours on a large cluster. Rook mons also write it to stderr, so a
+# mon pod's log reaches as far back as the container runtime keeps it.
+#
+get_cluster_log_info() {
+    local ns=$1
+    local t=log_info-${ns}
+    local pod
+
+    pod=$(kube -n ${ns} get pods -l app=rook-ceph-mon \
+               --field-selector=status.phase=Running \
+               -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    test -n "${pod}" || return
+
+    info "collecting the cluster log from ${pod} ..."
+
+    store -f filter_cluster_log ${t}-cluster_log-${pod} \
+          kube --request-timeout=0 -n ${ns} logs ${pod} -c mon \
+               --since=${CLUSTER_LOG_SINCE}
+}
+
+#
+# Logs of the pods of the daemons named with --daemon and of those with a
+# recent crash report (listed by ceph_diagnostics_collect.sh).
+#
+get_daemon_log_info() {
+    local ns=$1
+    local t=daemon_info
+    local daemon dtype id pod pods container restarts crashed
+
+    if [ -s "${RESULTS_DIR}/ceph_collect.tar.gz" ]; then
+        crashed=$(tar -xzOf "${RESULTS_DIR}/ceph_collect.tar.gz" \
+                      ceph-collect/cluster_health-crashed_daemons 2>/dev/null)
+    fi
+
+    for daemon in $(printf '%s\n' ${DAEMONS} ${crashed} | awk 'NF && !seen[$0]++'); do
+        dtype=${daemon%%.*}
+        id=${daemon#*.}
+        case "${daemon}" in
+            *.*) ;;
+            *) info "  ${daemon}: not a <type>.<id> daemon name, skipped"; continue ;;
+        esac
+
+        info "collecting logs of ${daemon} ..."
+
+        pods=$(kube -n ${ns} get pods \
+                    -l ceph_daemon_type=${dtype},ceph_daemon_id=${id} \
+                    -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)
+        if [ -z "${pods}" ]; then
+            # scaled to 0 or removed: the pod's log went with it
+            echo "no pod with labels ceph_daemon_type=${dtype},ceph_daemon_id=${id}" \
+                 "in ${ns}: its log is only in your log aggregator, if any" \
+                 > "${RESULTS_DIR}/${t}-${daemon}-no_pod"
+            continue
+        fi
+
+        for pod in ${pods}; do
+            store ${t}-${daemon}-${pod}-describe kube -n ${ns} describe pod ${pod}
+            kube -n ${ns} get pod ${pod} -o go-template='{{range .status.containerStatuses}}{{.name}} {{.restartCount}}{{"\n"}}{{end}}' 2>/dev/null |
+            while read container restarts; do
+                test -n "${container}" || continue
+                store -f censor_log ${t}-${daemon}-${pod}-${container} \
+                      kube --request-timeout=0 -n ${ns} logs ${pod} -c ${container} \
+                           --tail=${DAEMON_LOG_LINES} --timestamps
+                test "${restarts:-0}" -gt 0 || continue
+                store -f censor_log ${t}-${daemon}-${pod}-${container}-previous \
+                      kube --request-timeout=0 -n ${ns} logs ${pod} -c ${container} \
+                           --previous --tail=${DAEMON_LOG_LINES} --timestamps
+            done
+        done
+    done
+}
+
+NODE_INFO_SCRIPT='
+run() { echo "### $*"; "$@" 2>&1; echo; }
+run uname -a
+run cat /proc/cmdline
+run grep -m2 -E "model name|microcode" /proc/cpuinfo
+run lsblk -o NAME,KNAME,TYPE,SIZE,ROTA,MODEL,REV,FSTYPE
+run dmsetup table
+echo "### dmesg (errors only)"
+dmesg -T 2>&1 |
+    grep -iE "mce|hardware error|edac|nvme|i/o error|aer:|blk_update|ata[0-9]+|oom|killed process|segfault|hung task" |
+    tail -n 1000
+echo
+for d in $(smartctl --scan 2>/dev/null | cut -d" " -f1); do
+    run smartctl -H -A -l error $d
+done
+'
+
+#
+# Kernel and device info of the storage nodes, read through one running
+# osd pod per node (the osd container is privileged and sees the host's
+# devices and kernel log).
+#
+get_osd_node_info() {
+    local ns=$1
+    local t=osd_node_info
+    local node pod
+
+    if [ "${NODE_INFO}" != Y ]; then
+        info "skipping node info (--skip-node-info)"
+        return
+    fi
+
+    info "collecting kernel and device info through the osd pods ..."
+
+    kube -n ${ns} get pods -l app=rook-ceph-osd \
+         --field-selector=status.phase=Running \
+         -o go-template='{{range .items}}{{.spec.nodeName}} {{.metadata.name}}{{"\n"}}{{end}}' 2>/dev/null |
+    sort -u -k1,1 |
+    while read node pod; do
+        test -n "${pod}" || continue
+        # the script goes in on stdin, which also keeps it out of
+        # COLLECT_STATUS
+        echo "${NODE_INFO_SCRIPT}" |
+            store ${t}-${node} kube -n ${ns} exec -i ${pod} -c osd -- sh
+    done
+}
+
 find_toolbox_pod() {
     # a Running pod that is ready and not being deleted: a toolbox that was
     # just scaled down still shows phase Running while it terminates
@@ -367,7 +510,7 @@ get_ceph_collect() {
 
     # in the toolbox, the ceph CLI finds its config in /etc/ceph
     store -f censor_log ${t}-run kube --request-timeout=0 -n ${NAMESPACE} exec ${pod} -- sh -c \
-          "cd ${remote_dir} && sh ./ceph_diagnostics_collect.sh -d ${remote_dir} -a ${name} ${CEPH_COLLECT_OPTS}"
+          "cd ${remote_dir} && FROM_ROOK_COLLECT=Y sh ./ceph_diagnostics_collect.sh -d ${remote_dir} -a ${name} ${CEPH_COLLECT_OPTS}"
 
     # bring the archive back the same way
     if kube --request-timeout=0 -n ${NAMESPACE} exec ${pod} -- \
@@ -438,6 +581,22 @@ while [ $# -gt 0 ]; do
         -l|--log-lines)
             LOG_LINES="$2"
             shift 2
+            ;;
+        -D|--daemon)
+            DAEMONS="${DAEMONS} $2"
+            shift 2
+            ;;
+        -L|--daemon-log-lines)
+            DAEMON_LOG_LINES="$2"
+            shift 2
+            ;;
+        -C|--cluster-log-since)
+            CLUSTER_LOG_SINCE="$2"
+            shift 2
+            ;;
+        -N|--skip-node-info)
+            NODE_INFO=N
+            shift
             ;;
         -t|--timeout)
             KUBECTL_TIMEOUT="$2"
@@ -512,11 +671,14 @@ get_rook_crd_info
 get_namespace_info ${NAMESPACE}
 get_configmap_info ${NAMESPACE}
 get_log_info ${NAMESPACE}
+get_cluster_log_info ${NAMESPACE}
+get_osd_node_info ${NAMESPACE}
 if [ "${OPERATOR_NAMESPACE}" != "${NAMESPACE}" ]; then
     get_namespace_info ${OPERATOR_NAMESPACE}
     get_configmap_info ${OPERATOR_NAMESPACE}
     get_log_info ${OPERATOR_NAMESPACE}
 fi
 get_ceph_collect
+get_daemon_log_info ${NAMESPACE}
 
 archive_result

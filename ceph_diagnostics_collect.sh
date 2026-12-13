@@ -139,6 +139,17 @@ censor_config_log_json() {
               | censor_strings'
 }
 
+# The audit log has the arguments of every command.
+censor_audit_log() {
+    if [ -z "${CENSORED}" ]; then
+        "$@"
+        return
+    fi
+
+    "$@" | sed -E "s/(\"(value|val|key|secret|password|token|access_key|secret_key)\"[[:space:]]*:[[:space:]]*)\"[^\"]*\"/\1\"${CENSORED}\"/g" |
+        censor_values
+}
+
 censor_auth() {
     if [ -z "${CENSORED}" ]; then
         "$@"
@@ -326,6 +337,8 @@ get_health_info() {
     store    ${t}-balancer-status ${CEPH} balancer status
     store -s ${t}-service-status  ${CEPH} service status
     store -S ${t}-cluster_log     ${CEPH} log last 10000 cluster
+    # who ran which command when: osd down/out/destroy, config changes
+    store -S ${t}-audit_log       censor_audit_log ${CEPH} log last 10000 audit
 
     if [ "${CRASH_LAST_DAYS}" -gt 0 ]; then
         oldest=$(date -d "-${CRASH_LAST_DAYS} days" +%F)
@@ -343,6 +356,13 @@ get_health_info() {
         test "${id}" '<' "${oldest}" && continue
         store -s ${t}-crash_info_${id} ${CEPH} crash info ${id}
     done
+
+    # the daemons behind those crashes: get_osd_info adds the osds to its
+    # sample, and the Rook collector fetches the logs of their pods
+    for id in ${ids}; do
+        test "${id}" '<' "${oldest}" && continue
+        show_stored ${t}-crash_info_${id} | jq -r '.entity_name // empty' 2>/dev/null
+    done | sort -u > "${RESULTS_DIR}/${t}-crashed_daemons"
 }
 
 get_monitor_info() {
@@ -424,7 +444,7 @@ get_manager_info() {
 
 get_osd_info() {
     local t=osd_info
-    local osds
+    local osds crashed
 
     info "collecting osd info ..."
 
@@ -465,6 +485,14 @@ get_osd_info() {
                    }'
              )
     fi
+
+    # An osd that crashed recently is the one to look at, whatever its
+    # weight: add those that are up to the sample.
+    crashed=$(show_stored ${t}-tree.json |
+              jq -r '.nodes[]? | select(.type == "osd" and .status == "up") |
+                     .name' 2>/dev/null |
+              grep -Fx -f "${RESULTS_DIR}/cluster_health-crashed_daemons" 2>/dev/null)
+    osds=$(printf '%s\n' ${osds} ${crashed} | awk 'NF && !seen[$0]++')
 
     if [ "${RESET_OSD_PERF_AND_SLEEP}" -gt 0 ]; then
         store_tell -S "${osds}" ${t} perf_reset perf reset all
@@ -746,6 +774,10 @@ report_status() {
     failed=$(awk '$1 != 0 || ($2 != "-" && $2 != 0)' "${status}" | wc -l)
 
     {
+        if [ -n "${ROOK_NOTE}" ]; then
+            echo "${ROOK_NOTE}"
+            echo ""
+        fi
         echo "collected ${total} commands, ${failed} did not succeed"
         if [ "${failed}" -gt 0 ]; then
             echo ""
@@ -941,6 +973,19 @@ if { ! which ${CEPH%% *} > /dev/null 2>&1 || [ ! -r "${CEPH_CONFIG_FILE}" ]; } &
              "toolbox pod." >&2
         exit 1
     fi
+fi
+
+# Run by hand in the Rook toolbox: the Ceph side is all this script can see
+# from there. FROM_ROOK_COLLECT is set by the Rook collector.
+ROOK_NOTE=
+if [ -z "${FROM_ROOK_COLLECT}" ] &&
+   { [ -d /etc/rook ] || [ -n "${ROOK_CEPH_USERNAME}" ]; }; then
+    ROOK_NOTE="NOTE: this is a Rook cluster, and this archive has the Ceph side only:
+no daemon logs, pod restarts, events or node info. For those, run
+ceph_diagnostics_rook_collect.sh on a machine where kubectl works; it also
+runs this script in the toolbox."
+    echo "${ROOK_NOTE}" >&2
+    echo >&2
 fi
 
 # check `jq` is available
